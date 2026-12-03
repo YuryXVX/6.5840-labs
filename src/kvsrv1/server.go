@@ -73,9 +73,7 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 			kv.data[args.Key] = Entry{Value: args.Value, Version: args.Version + 1}
 			*reply = rpc.PutReply{Err: rpc.OK}
 		} else {
-			*reply = rpc.PutReply{
-				Err: rpc.ErrVersion,
-			}
+			*reply = rpc.PutReply{Err: rpc.ErrVersion}
 		}
 
 		return
