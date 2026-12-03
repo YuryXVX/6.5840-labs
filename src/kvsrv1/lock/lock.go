@@ -3,7 +3,9 @@ package lock
 import (
 	"math/rand/v2"
 	"strings"
+	"time"
 
+	"6.5840/kvsrv1/rpc"
 	kvtest "6.5840/kvtest1"
 )
 
@@ -42,9 +44,44 @@ func MakeLock(ck kvtest.IKVClerk, lockname string) *Lock {
 }
 
 func (lk *Lock) Acquire() {
-	// Your code here
+	for {
+		val, ver, err := lk.ck.Get(lk.lockKey)
+
+		switch err {
+		case rpc.ErrNoKey:
+			putErr := lk.ck.Put(lk.lockKey, lk.clientID, 0)
+
+			if putErr == rpc.OK {
+				return
+			}
+		case rpc.OK:
+			if val == lk.clientID {
+				return
+			}
+			if val == "" {
+				putErr := lk.ck.Put(lk.lockKey, lk.clientID, ver)
+				if putErr == rpc.OK {
+					return
+				}
+			}
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (lk *Lock) Release() {
-	// Your code here
+	for {
+		val, ver, err := lk.ck.Get(lk.lockKey)
+		if err == rpc.ErrNoKey || val != lk.clientID {
+			return
+		}
+
+		putErr := lk.ck.Put(lk.lockKey, "", ver)
+		if putErr == rpc.OK {
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
 }
