@@ -87,6 +87,7 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	}
 
 	kv.data[args.Key] = Entry{Value: args.Value, Version: 1}
+	*reply = rpc.PutReply{Err: rpc.OK}
 }
 
 // You can ignore all arguments; they are for replicated KVservers
