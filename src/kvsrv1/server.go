@@ -18,32 +18,77 @@ func DPrintf(format string, a ...interface{}) (n int, err error) {
 	return
 }
 
-type KVServer struct {
-	mu sync.Mutex
+type Entry struct {
+	Value   string
+	Version rpc.Tversion
+}
 
-	// Your definitions here.
+type KVServer struct {
+	mu   sync.Mutex
+	data map[string]Entry
 }
 
 func MakeKVServer() *KVServer {
-	kv := &KVServer{}
-	// Your code here.
+	kv := &KVServer{
+		data: make(map[string]Entry),
+	}
+
 	return kv
 }
 
 // Get returns the value and version for args.Key, if args.Key
 // exists. Otherwise, Get returns ErrNoKey.
-func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) error {
-	// Your code here.
-	return nil
+func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	data, ok := kv.data[args.Key]
+
+	if !ok {
+		*reply = rpc.GetReply{
+			Err: rpc.ErrNoKey,
+		}
+		return
+	}
+
+	*reply = rpc.GetReply{
+		Value:   data.Value,
+		Version: data.Version,
+		Err:     rpc.OK,
+	}
 }
 
 // Update the value for a key if args.Version matches the version of
 // the key on the server. If versions don't match, return ErrVersion.
 // If the key doesn't exist, Put installs the value if the
 // args.Version is 0, and returns ErrNoKey otherwise.
-func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) error {
-	// Your code here.
-	return nil
+func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	data, ok := kv.data[args.Key]
+
+	if ok {
+		if data.Version == args.Version {
+			kv.data[args.Key] = Entry{Value: args.Value, Version: args.Version + 1}
+			*reply = rpc.PutReply{Err: rpc.OK}
+		} else {
+			*reply = rpc.PutReply{
+				Err: rpc.ErrVersion,
+			}
+		}
+
+		return
+	}
+
+	if args.Version != 0 {
+		*reply = rpc.PutReply{
+			Err: rpc.ErrNoKey,
+		}
+		return
+	}
+
+	kv.data[args.Key] = Entry{Value: args.Value, Version: 1}
 }
 
 // You can ignore all arguments; they are for replicated KVservers
