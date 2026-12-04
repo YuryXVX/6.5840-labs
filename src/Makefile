@@ -5,9 +5,12 @@ VERB=-v
 RACE=-race
 VER=$(shell go version | grep -q 'go1.17.[012345]'; echo $$?)
 
-.PHONY: .FORCE check-version mr mr-build kvsrv1 kvsrv1-build lock1 lock1-build
+# Use RAFT=--raft-state-machine to run with an alternative raft
+# implementation than the default in raft1.
 
-all: mr kvsrv1
+.PHONY: .FORCE check-version mr mr-build kvsrv1 kvsrv1-build lock1 lock1-build raft1 raft1-build
+
+all: mr kvsrv1 raft1
 
 kvsrv1: .FORCE check-version kvsrv1-build
 	cd kvsrv1; go test $(VERB) $(RACE) $(RUN)
@@ -19,6 +22,12 @@ lock1-build: .FORCE kvsrv1-build
 
 lock1: .FORCE check-version lock1-build
 	cd kvsrv1/lock; go test $(VERB) $(RACE) $(RUN)
+
+raft1-build: .FORCE check-version
+	go build $(RACE) -o main/raft1d main/raft1d.go
+
+raft1: .FORCE check-version raft1-build
+	cd raft1; go test $(VERB) $(RACE) $(RUN) $(RAFT)
 
 mr: .FORCE check-version mr-build
 	cd mr; go test $(VERB) $(RACE) $(RUN)
