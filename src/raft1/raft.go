@@ -10,7 +10,6 @@ package raft
 import (
 	//	"bytes"
 
-	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -23,7 +22,10 @@ import (
 	tester "6.5840/tester1"
 )
 
-type LogEntry struct{ Term int }
+type LogEntry struct {
+	Term    int
+	Command interface{}
+}
 
 type RequestVoteArgs struct {
 	Term         int
@@ -51,6 +53,10 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+
+	// для быстрого отката nextIndex (conflict optimization)
+	ConflictIndex int
+	ConflictTerm  int
 }
 
 type State = int
@@ -90,7 +96,10 @@ type Raft struct {
 
 	killCh         chan struct{}
 	resetTimeoutCh chan struct{}
+	applyNotifyCh  chan struct{}
+	stopCh         chan struct{}
 	applyCond      sync.Cond
+	applyChan      chan raftapi.ApplyMsg
 }
 
 // return currentTerm and whether this server
@@ -247,11 +256,20 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	index := rf.commitIndex
 	term := rf.currentTerm
 	isLeader := rf.state == Leader
 
-	return index, term, isLeader
+	if !isLeader {
+		return -1, -1, false
+	}
+
+	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
+	rf.matchIndex[rf.me] = rf.lastLogIndex()
+	rf.nextIndex[rf.me] = rf.lastLogIndex() + 1
+
+	rf.broadcastHeartbeatLocked()
+
+	return rf.lastLogIndex(), term, isLeader
 }
 
 func randomElectionTimeout() time.Duration {
@@ -321,8 +339,13 @@ func (r *Raft) broadcastHeartbeatLocked() {
 			continue
 		}
 
-		prevLogIndex := r.nextIndex[i] - 1
+		nextIndex := r.nextIndex[i]
+
+		prevLogIndex := nextIndex - 1
 		prevLogTerm := r.log[prevLogIndex].Term
+
+		entries := make([]LogEntry, len(r.log)-nextIndex)
+		copy(entries, r.log[nextIndex:])
 
 		args := AppendEntriesArgs{
 			Term:         term,
@@ -330,7 +353,7 @@ func (r *Raft) broadcastHeartbeatLocked() {
 			PrevLogIndex: prevLogIndex,
 			PrevLogTerm:  prevLogTerm,
 			LeaderCommit: r.commitIndex,
-			Entries:      nil,
+			Entries:      entries,
 		}
 
 		go func(peer *labrpc.ClientEnd) {
@@ -343,11 +366,63 @@ func (r *Raft) broadcastHeartbeatLocked() {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 
+			// устаревший ответ (терм/состояние уже сменились)
+			if r.state != Leader || r.currentTerm != term {
+				if reply.Term > r.currentTerm {
+					r.becomeFollowerLocked(reply.Term)
+					r.resetElectionTimer()
+				}
+				return
+			}
+
 			if reply.Term > r.currentTerm {
 				r.becomeFollowerLocked(reply.Term)
 				r.resetElectionTimer()
+				return
+			}
+
+			if reply.Success {
+				match := prevLogIndex + len(args.Entries)
+				if match > r.matchIndex[i] {
+					r.matchIndex[i] = match
+				}
+				r.nextIndex[i] = r.matchIndex[i] + 1
+				r.advanceCommitIndex()
+			} else {
+				r.backupNextIndex(i, reply)
 			}
 		}(peer)
+	}
+}
+
+// backupNextIndex быстро откатывает nextIndex для peer i по информации о
+// конфликте из ответа follower'а (conflict optimization из Raft paper).
+func (r *Raft) backupNextIndex(i int, reply *AppendEntriesReply) {
+	if reply.ConflictTerm == -1 {
+		r.nextIndex[i] = reply.ConflictIndex
+	} else {
+		idx := -1
+		for j := r.lastLogIndex(); j >= 1; j-- {
+			if r.log[j].Term == reply.ConflictTerm {
+				idx = j
+				break
+			}
+			if r.log[j].Term < reply.ConflictTerm {
+				break
+			}
+		}
+		if idx != -1 {
+			r.nextIndex[i] = idx + 1
+		} else {
+			r.nextIndex[i] = reply.ConflictIndex
+		}
+	}
+
+	if r.nextIndex[i] < 1 {
+		r.nextIndex[i] = 1
+	}
+	if r.nextIndex[i] > r.lastLogIndex()+1 {
+		r.nextIndex[i] = r.lastLogIndex() + 1
 	}
 }
 
@@ -374,7 +449,7 @@ func (r *Raft) sendRequestElectionVote(args *RequestVoteArgs, vote *int, peer in
 	if reply.VoteGranted {
 		*vote++
 
-		if *vote > (len(r.peers) / 2) {
+		if r.state == Candidate && *vote > (len(r.peers)/2) {
 			r.becomeLeaderLocked()
 		}
 	}
@@ -386,34 +461,158 @@ func (r *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply)
 
 	reply.Term = r.currentTerm
 	reply.Success = false
+	reply.ConflictIndex = -1
+	reply.ConflictTerm = -1
 
+	// если лидер старый то отклоняем
 	if args.Term < r.currentTerm {
 		return
 	}
 
+	// если терм лидера больше — становимся фолловером и принимаем его терм
 	if args.Term > r.currentTerm {
 		r.becomeFollowerLocked(args.Term)
-		reply.Term = r.currentTerm
-	}
-
-	if r.state == Candidate {
+	} else if r.state != Follower {
 		r.state = Follower
 	}
+	reply.Term = r.currentTerm
 
 	r.resetElectionTimer()
+
+	// у фолловера нет записи по PrevLogIndex — просим лидера откатиться
+	if args.PrevLogIndex > r.lastLogIndex() {
+		reply.ConflictIndex = r.lastLogIndex() + 1
+		reply.ConflictTerm = -1
+		return
+	}
+
+	// терм в PrevLogIndex не совпал — отдаём первый индекс этого терма
+	if r.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		reply.ConflictTerm = r.log[args.PrevLogIndex].Term
+		idx := args.PrevLogIndex
+		for idx > 1 && r.log[idx-1].Term == reply.ConflictTerm {
+			idx--
+		}
+		reply.ConflictIndex = idx
+		return
+	}
+
+	// дозапись/обрезка лога: режем только при реальном конфликте термов
+	for i := range args.Entries {
+		idx := args.PrevLogIndex + 1 + i
+
+		if idx <= r.lastLogIndex() {
+			if r.log[idx].Term != args.Entries[i].Term {
+				r.log = r.log[:idx]
+				r.log = append(r.log, args.Entries[i:]...)
+				break
+			}
+		} else {
+			r.log = append(r.log, args.Entries[i:]...)
+			break
+		}
+	}
+
+	if args.LeaderCommit > r.commitIndex {
+		lastNewIdx := args.PrevLogIndex + len(args.Entries)
+
+		if args.LeaderCommit < lastNewIdx {
+			r.commitIndex = args.LeaderCommit
+		} else {
+			r.commitIndex = lastNewIdx
+		}
+
+		r.signalApplyLocked()
+	}
+
 	reply.Success = true
 }
 
-func (f *Raft) applyLogs() {}
+func (r *Raft) advanceCommitIndex() {
+	for N := r.lastLogIndex(); N > r.commitIndex; N-- {
+		if r.log[N].Term != r.currentTerm {
+			continue
+		}
+
+		count := 1 // лидер сам уже имеет запись N
+		for i := range r.peers {
+			if i == r.me {
+				continue
+			}
+			if r.matchIndex[i] >= N {
+				count++
+			}
+		}
+
+		totalNodes := len(r.peers)
+		if count > totalNodes/2 {
+			r.commitIndex = N
+			r.signalApplyLocked()
+			break
+		}
+	}
+}
+
+type ApplyMsg struct {
+	CommandValid bool
+	Command      interface{}
+	CommandIndex int
+}
+
+func (r *Raft) flushCommittedEntries() {
+	for {
+		r.mu.Lock()
+
+		if r.lastApplied >= r.commitIndex {
+			r.mu.Unlock()
+			return
+		}
+
+		r.lastApplied++
+
+		msg := raftapi.ApplyMsg{
+			CommandValid: true,
+			Command:      r.log[r.lastApplied].Command,
+			CommandIndex: r.lastApplied,
+		}
+
+		r.mu.Unlock()
+
+		select {
+		case r.applyChan <- msg:
+		case <-r.stopCh:
+			return
+		case <-r.killCh:
+			return
+		}
+	}
+}
+
+func (r *Raft) signalApplyLocked() {
+	select {
+	case r.applyNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Raft) applyLogs() {
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case <-r.applyNotifyCh:
+			r.flushCommittedEntries()
+		}
+	}
+}
 
 func (r *Raft) heartbeat() {
-	ticker := time.NewTicker(30 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-r.killCh:
-			fmt.Println("kill leader node ", r.me)
 			return
 		case <-ticker.C:
 			r.mu.Lock()
@@ -479,7 +678,9 @@ func Make(peers []*labrpc.ClientEnd,
 	rf.log = []LogEntry{{Term: 0}}
 	rf.resetTimeoutCh = make(chan struct{}, 1)
 	rf.killCh = make(chan struct{}, 1)
-	rf.applyCond = *sync.NewCond(&rf.mu)
+	rf.stopCh = make(chan struct{}, 1)
+	rf.applyNotifyCh = make(chan struct{}, 1)
+	rf.applyChan = applyCh
 
 	// Your initialization code here (3A, 3B, 3C).
 
